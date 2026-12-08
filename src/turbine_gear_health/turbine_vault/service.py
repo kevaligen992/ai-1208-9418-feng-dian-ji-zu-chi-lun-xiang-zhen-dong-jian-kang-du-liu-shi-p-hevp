@@ -54,6 +54,7 @@ class TurbineVaultStore:
                     turbine_id TEXT PRIMARY KEY,
                     active_version INTEGER NOT NULL,
                     revision INTEGER NOT NULL,
+                    active_activation_id INTEGER NOT NULL DEFAULT 0,
                     updated_at_ms INTEGER NOT NULL
                 );
 
@@ -86,6 +87,7 @@ class TurbineVaultStore:
                     shift_level TEXT NOT NULL,
                     ood_flag INTEGER NOT NULL,
                     is_superseded INTEGER NOT NULL DEFAULT 0,
+                    activation_id INTEGER,
                     details_json TEXT NOT NULL
                 );
 
@@ -108,6 +110,32 @@ class TurbineVaultStore:
                     ts_ms INTEGER NOT NULL
                 );
                 """
+            )
+            # Lightweight additive migration for databases created before activation tracking.
+            head_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(turbine_heads);")}
+            if "active_activation_id" not in head_cols:
+                self._conn.execute(
+                    "ALTER TABLE turbine_heads ADD COLUMN active_activation_id INTEGER NOT NULL DEFAULT 0;"
+                )
+            snap_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(inspection_snapshots);")}
+            if "activation_id" not in snap_cols:
+                self._conn.execute("ALTER TABLE inspection_snapshots ADD COLUMN activation_id INTEGER;")
+                # Legacy snapshots predate activation tracking: assign them to generation 0
+                # so they remain archive-only and never resurrect into a later active view.
+                self._conn.execute(
+                    "UPDATE inspection_snapshots SET activation_id = 0 WHERE activation_id IS NULL;"
+                )
+                self._conn.execute(
+                    "UPDATE inspection_snapshots SET is_superseded = 1 WHERE activation_id = 0;"
+                )
+            # Safe for both fresh and migrated databases once the column exists.
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_snapshots_activation "
+                "ON inspection_snapshots(turbine_id, activation_id);"
+            )
+            # Legacy rows with zero/NULL activation are treated as archived generations.
+            self._conn.execute(
+                "UPDATE turbine_heads SET active_activation_id = revision WHERE active_activation_id = 0;"
             )
 
     def close(self) -> None:
@@ -136,6 +164,8 @@ class TurbineVaultStore:
         )
 
     def _row_to_snapshot(self, row: sqlite3.Row) -> InspectionSnapshot:
+        keys = row.keys()
+        activation_value = row["activation_id"] if "activation_id" in keys else None
         return InspectionSnapshot(
             snapshot_id=row["snapshot_id"],
             turbine_id=row["turbine_id"],
@@ -150,6 +180,7 @@ class TurbineVaultStore:
             ood_flag=bool(row["ood_flag"]),
             is_superseded=bool(row["is_superseded"]),
             details=json.loads(row["details_json"]),
+            activation_id=None if activation_value is None else int(activation_value),
         )
 
     def publish_baseline(
@@ -224,23 +255,28 @@ class TurbineVaultStore:
                 )
                 self._conn.execute(
                     """
-                    INSERT INTO turbine_heads (turbine_id, active_version, revision, updated_at_ms)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO turbine_heads (
+                        turbine_id, active_version, revision, active_activation_id, updated_at_ms
+                    )
+                    VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(turbine_id) DO UPDATE SET
                         active_version = excluded.active_version,
                         revision = excluded.revision,
+                        active_activation_id = excluded.active_activation_id,
                         updated_at_ms = excluded.updated_at_ms
                     """,
-                    (baseline.turbine_id, next_version, next_revision, now_ms),
+                    (baseline.turbine_id, next_version, next_revision, next_revision, now_ms),
                 )
-                # Isolate snapshots computed under superseded baselines.
+                # Every earlier activation is now superseded. Pre-overhaul alerts stay
+                # archived forever: activation identity, not version equality, gates the
+                # active view, so a later rollback can never resurrect them.
                 self._conn.execute(
                     """
                     UPDATE inspection_snapshots
                     SET is_superseded = 1
-                    WHERE turbine_id = ? AND baseline_version != ?
+                    WHERE turbine_id = ? AND COALESCE(activation_id, 0) != ?
                     """,
-                    (baseline.turbine_id, next_version),
+                    (baseline.turbine_id, next_revision),
                 )
                 self._conn.execute(
                     """
@@ -319,19 +355,22 @@ class TurbineVaultStore:
                 self._conn.execute(
                     """
                     UPDATE turbine_heads
-                    SET active_version = ?, revision = ?, updated_at_ms = ?
+                    SET active_version = ?, revision = ?, active_activation_id = ?, updated_at_ms = ?
                     WHERE turbine_id = ?
                     """,
-                    (target_version, next_revision, now_ms, turbine_id),
+                    (target_version, next_revision, next_revision, now_ms, turbine_id),
                 )
-                # Isolate scores produced under non-active versions.
+                # A rollback starts a *new* activation even though the baseline version
+                # matches an earlier generation. Snapshots from prior activations stay
+                # archived: pre-overhaul alerts are queryable via audit/archive views only
+                # and never re-enter the active maintenance picture.
                 self._conn.execute(
                     """
                     UPDATE inspection_snapshots
-                    SET is_superseded = CASE WHEN baseline_version = ? THEN 0 ELSE 1 END
-                    WHERE turbine_id = ?
+                    SET is_superseded = 1
+                    WHERE turbine_id = ? AND COALESCE(activation_id, 0) != ?
                     """,
-                    (target_version, turbine_id),
+                    (turbine_id, next_revision),
                 )
                 self._conn.execute(
                     """
@@ -404,19 +443,34 @@ class TurbineVaultStore:
                         return self._row_to_snapshot(existing), False
 
                 head = self._conn.execute(
-                    "SELECT active_version FROM turbine_heads WHERE turbine_id = ?",
+                    "SELECT active_version, active_activation_id FROM turbine_heads WHERE turbine_id = ?",
                     (snapshot.turbine_id,),
                 ).fetchone()
-                active_version = int(head["active_version"]) if head else snapshot.baseline_version
-                superseded = snapshot.is_superseded or (snapshot.baseline_version != active_version)
+                if head is not None:
+                    active_version = int(head["active_version"])
+                    current_activation = int(head["active_activation_id"])
+                else:
+                    active_version = snapshot.baseline_version
+                    current_activation = snapshot.activation_id or 0
+                # The caller may pin an explicit activation (e.g. epoch captured before
+                # processing a batch); otherwise bind to the currently active activation.
+                activation_id = (
+                    snapshot.activation_id
+                    if snapshot.activation_id is not None
+                    else current_activation
+                )
+                superseded = snapshot.is_superseded or (
+                    snapshot.baseline_version != active_version
+                    or activation_id != current_activation
+                )
 
                 self._conn.execute(
                     """
                     INSERT INTO inspection_snapshots (
                         snapshot_id, turbine_id, baseline_version, idempotency_key,
                         ts_ms, regime, health_score, failure_risk, maint_tier,
-                        shift_level, ood_flag, is_superseded, details_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        shift_level, ood_flag, is_superseded, activation_id, details_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         snapshot.snapshot_id,
@@ -431,6 +485,7 @@ class TurbineVaultStore:
                         snapshot.shift_level,
                         1 if snapshot.ood_flag else 0,
                         1 if superseded else 0,
+                        activation_id,
                         json.dumps(snapshot.details, sort_keys=True),
                     ),
                 )
@@ -447,13 +502,25 @@ class TurbineVaultStore:
     def query_snapshots(
         self, turbine_id: str, active_only: bool = True, limit: int = 50
     ) -> list[InspectionSnapshot]:
+        """Query snapshots.
+
+        ``active_only=True`` returns only snapshots produced under the turbine's
+        current activation (matching ``turbine_heads.active_activation_id``).
+        Snapshots from earlier overhauls remain archived even if a rollback restores
+        the same baseline version, so pre-overhaul alerts can never drive current
+        maintenance decisions. Use ``active_only=False`` for the full audit archive.
+        """
         with self._lock:
             if active_only:
                 rows = self._conn.execute(
                     """
-                    SELECT * FROM inspection_snapshots
-                    WHERE turbine_id = ? AND is_superseded = 0
-                    ORDER BY ts_ms DESC
+                    SELECT s.*
+                    FROM inspection_snapshots s
+                    JOIN turbine_heads h
+                      ON h.turbine_id = s.turbine_id
+                     AND COALESCE(s.activation_id, 0) = h.active_activation_id
+                    WHERE s.turbine_id = ? AND s.is_superseded = 0
+                    ORDER BY s.ts_ms DESC
                     LIMIT ?
                     """,
                     (turbine_id, max(1, limit)),
@@ -469,6 +536,20 @@ class TurbineVaultStore:
                     (turbine_id, max(1, limit)),
                 ).fetchall()
             return [self._row_to_snapshot(r) for r in rows]
+
+    def get_active_activation_id(self, turbine_id: str) -> int:
+        """Return the monotonic activation id (revision at activation time) for a turbine."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT active_activation_id FROM turbine_heads WHERE turbine_id = ?",
+                (turbine_id,),
+            ).fetchone()
+            if row is None:
+                raise VaultError(
+                    VaultErrorCode.BASELINE_NOT_FOUND,
+                    f"No active baseline for turbine {turbine_id}",
+                )
+            return int(row["active_activation_id"])
 
     def get_audit_log(self, turbine_id: str, limit: int = 50) -> list[AuditRecord]:
         with self._lock:
@@ -501,11 +582,15 @@ class TurbineVaultStore:
             mode = self._conn.execute("PRAGMA journal_mode;").fetchone()[0]
             turbines = self._conn.execute("SELECT COUNT(*) FROM turbine_heads;").fetchone()[0]
             snapshots = self._conn.execute("SELECT COUNT(*) FROM inspection_snapshots;").fetchone()[0]
+            archived = self._conn.execute(
+                "SELECT COUNT(*) FROM inspection_snapshots WHERE is_superseded = 1;"
+            ).fetchone()[0]
             return {
                 "status": "ok",
                 "journal_mode": str(mode),
                 "turbines_registered": int(turbines),
                 "snapshots_stored": int(snapshots),
+                "snapshots_archived": int(archived),
             }
 
 

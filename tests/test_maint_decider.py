@@ -91,7 +91,9 @@ class TestMaintDecider(unittest.TestCase):
 
     def test_confirmed_sustained_degradation_escalates_to_emergency_stop(self) -> None:
         decisions = []
-        for i in range(1, 5):
+        # Warmup (first warmup_min_samples frames) intentionally caps escalation so a
+        # freshly activated baseline cannot trip emergency curtailment on a few frames.
+        for i in range(1, 10):
             decisions.append(
                 self.arbiter.decide(
                     self._health(0.92, wind_mps=10.2, kind=ImpulseKind.SUSTAINED_DEGRADATION, ood=True, seq=i),
@@ -101,6 +103,36 @@ class TestMaintDecider(unittest.TestCase):
         self.assertEqual(decisions[-1].tier, MaintenanceTier.EMERGENCY_STOP)
         self.assertFalse(decisions[-1].curtailment_deferred)
         self.assertGreaterEqual(decisions[-1].sustained_confirm_streak, 3)
+        self.assertTrue(decisions[-1].evidence_ready)
+        self.assertTrue(decisions[-1].samples_since_activation >= 6)
+
+    def test_warmup_gate_caps_escalation_until_enough_fresh_readings(self) -> None:
+        # Immediately after activation, severe readings must not reach EMERGENCY_STOP:
+        # the system flags the tier provisional because post-activation samples are few.
+        warmup_decisions = []
+        for i in range(1, 4):
+            warmup_decisions.append(
+                self.arbiter.decide(
+                    self._health(0.95, wind_mps=10.2, kind=ImpulseKind.SUSTAINED_DEGRADATION, ood=True, seq=i),
+                    self._shift(ShiftLevel.CRITICAL),
+                )
+            )
+        for dec in warmup_decisions:
+            self.assertNotEqual(dec.tier, MaintenanceTier.EMERGENCY_STOP)
+            self.assertFalse(dec.evidence_ready)
+            self.assertIn("ACTIVATION_WARMUP", dec.warmup_reasons)
+            self.assertEqual(dec.activation_id, 1)
+
+        # Once enough fresh readings accumulate, the cap lifts and the hazard confirms.
+        later = None
+        for i in range(4, 9):
+            later = self.arbiter.decide(
+                self._health(0.95, wind_mps=10.2, kind=ImpulseKind.SUSTAINED_DEGRADATION, ood=True, seq=i),
+                self._shift(ShiftLevel.CRITICAL),
+            )
+        assert later is not None
+        self.assertTrue(later.evidence_ready)
+        self.assertEqual(later.tier, MaintenanceTier.EMERGENCY_STOP)
 
     def test_transient_emi_spike_dampened_to_watch(self) -> None:
         dec = self.arbiter.decide(
@@ -136,7 +168,7 @@ class TestMaintDecider(unittest.TestCase):
         self.assertEqual(len(self.arbiter.stale_quarantine_records()), 2)
 
     def test_baseline_sync_resets_escalated_tier_after_overhaul(self) -> None:
-        for i in range(1, 5):
+        for i in range(1, 9):
             self.arbiter.decide(
                 self._health(0.92, kind=ImpulseKind.SUSTAINED_DEGRADATION, ood=True, seq=i),
                 self._shift(ShiftLevel.CRITICAL),
@@ -157,6 +189,11 @@ class TestMaintDecider(unittest.TestCase):
         self.assertTrue(self.arbiter.sync_baseline(v2))
         self.assertEqual(self.arbiter.current_tier, MaintenanceTier.NORMAL)
         self.assertEqual(self.arbiter.active_baseline_version, 2)
+        # New activation invalidates prior evidence: readiness must be rebuilt.
+        self.assertEqual(self.arbiter.samples_since_activation, 0)
+        ready, reasons = self.arbiter.evidence_readiness()
+        self.assertFalse(ready)
+        self.assertIn("ACTIVATION_WARMUP", reasons)
 
 
 if __name__ == "__main__":

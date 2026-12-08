@@ -12,8 +12,8 @@ Online vibration condition-monitoring service for onshore wind-turbine planetary
 - **Impulse Filtering (`impulse_trimmer`)**: Bounded-memory streaming impulse filter distinguishing single-frame electromagnetic spikes from sustained bearing surface wear.
 - **Health Calibration (`health_calibrator`)**: Converts filtered vibration severity into bounded failure-risk probabilities and flags out-of-distribution sensor excursions.
 - **Distribution Shift Tracking (`regime_shift`)**: Sliding-window drift detector comparing live regime-normalized vibration histograms against baseline reference profiles.
-- **Maintenance Arbitration (`maint_decider`)**: Maps calibrated risk, shift severity, and wind-gust transients into four maintenance tiers (`NORMAL`, `WATCH`, `SCHEDULE_MAINT`, `EMERGENCY_STOP`).
-- **Versioned Persistence (`turbine_vault`)**: SQLite WAL storage for gearbox baselines with optimistic concurrency control, idempotent snapshot recording, rollback audit trails, and self-contained benchmark/fuzz harnesses.
+- **Maintenance Arbitration (`maint_decider`)**: Maps calibrated risk, shift severity, and wind-gust transients into four maintenance tiers (`NORMAL`, `WATCH`, `SCHEDULE_MAINT`, `EMERGENCY_STOP`), with a post-activation readiness gate that caps escalation during evidence warmup.
+- **Versioned Persistence (`turbine_vault`)**: SQLite WAL storage for gearbox baselines with optimistic concurrency control, idempotent snapshot recording bound to monotonic activation epochs, rollback audit trails, archive-only pre-overhaul alerts, and self-contained benchmark/fuzz harnesses.
 
 ## Quick Start
 
@@ -28,6 +28,9 @@ PYTHONPATH=src python3 -m turbine_gear_health.cli demo
 
 # Run throughput & memory benchmark
 PYTHONPATH=src python3 -m turbine_gear_health.cli bench --items 1500
+
+# Run long-stream version-switch stress test (P95 <= 3ms, peak memory <= 2MiB)
+PYTHONPATH=src python3 -m turbine_gear_health.cli stress --items 2400
 
 # Run adversarial stream robustness checks
 PYTHONPATH=src python3 -m turbine_gear_health.cli fuzz
@@ -51,7 +54,7 @@ curl -fsS http://127.0.0.1:18317/routes
 | `GET` | `/healthz` | Liveness and SQLite store readiness |
 | `GET` | `/routes` | Registered HTTP API route inventory |
 | `POST` | `/api/v1/turbines/<id>/vibrations` | Ingest a batch of accelerometer frames and evaluate health |
-| `GET` | `/api/v1/turbines/<id>/health` | Retrieve latest active-baseline health assessment and history |
+| `GET` | `/api/v1/turbines/<id>/health` | Retrieve latest active-activation health assessment, evidence readiness, and current/archived snapshot history |
 | `GET` | `/api/v1/turbines/<id>/shifts` | Query current sliding-window regime distribution shift alerts |
 | `POST` | `/api/v1/baselines` | Publish, update (with revision check), or roll back a turbine baseline |
 

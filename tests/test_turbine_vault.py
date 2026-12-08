@@ -101,6 +101,7 @@ class TestTurbineVault(unittest.TestCase):
     def test_baseline_upgrade_and_rollback_isolate_stale_snapshots_with_audit(self) -> None:
         b1 = default_baseline_for_turbine("WTG-V-3")
         s1 = self.store.publish_baseline(b1, expected_revision=None, actor="ops", reason="v1")
+        self.assertEqual(self.store.get_active_activation_id("WTG-V-3"), 1)
         self.store.record_snapshot(
             InspectionSnapshot("s-v1", "WTG-V-3", 1, "k1", 1000, "RATED_WIND", 88.0, 0.12, "NORMAL", "NONE", False)
         )
@@ -116,18 +117,38 @@ class TestTurbineVault(unittest.TestCase):
             regimes=b1.regimes,
         )
         s2 = self.store.publish_baseline(b2, expected_revision=s1.revision, actor="ops", reason="overhaul")
+        self.assertEqual(self.store.get_active_activation_id("WTG-V-3"), 2)
         self.store.record_snapshot(
             InspectionSnapshot("s-v2", "WTG-V-3", 2, "k2", 2000, "RATED_WIND", 50.0, 0.50, "WATCH", "WATCH", False)
         )
         active_v2 = self.store.query_snapshots("WTG-V-3", active_only=True)
         self.assertEqual([x.snapshot_id for x in active_v2], ["s-v2"])
+        self.assertEqual(active_v2[0].activation_id, 2)
 
-        # Roll back to v1 -> v2 snapshots isolated, v1 active again, audit log updated.
+        # Roll back to v1. The baseline *version* returns, but this is a brand-new
+        # activation (revision 3). Pre-overhaul alert s-v1 must stay archive-only:
+        # it can be queried via the full archive but must never re-enter the active view.
         rb = self.store.rollback_baseline("WTG-V-3", target_version=1, expected_revision=s2.revision, actor="ops", reason="revert")
         self.assertEqual(rb.version, 1)
         self.assertEqual(rb.revision, 3)
+        self.assertEqual(self.store.get_active_activation_id("WTG-V-3"), 3)
         active_after_rb = self.store.query_snapshots("WTG-V-3", active_only=True)
-        self.assertEqual([x.snapshot_id for x in active_after_rb], ["s-v1"])
+        self.assertEqual(active_after_rb, [])
+
+        # Both older generations remain available for audit/archive lookup only.
+        archive = self.store.query_snapshots("WTG-V-3", active_only=False)
+        self.assertEqual({x.snapshot_id for x in archive}, {"s-v1", "s-v2"})
+        self.assertTrue(all(x.is_superseded for x in archive))
+        self.assertEqual({x.activation_id for x in archive}, {1, 2})
+
+        # Fresh snapshots under the rollback activation belong to activation 3 and are active.
+        self.store.record_snapshot(
+            InspectionSnapshot("s-v1-rb", "WTG-V-3", 1, "k3", 3000, "RATED_WIND", 70.0, 0.30, "WATCH", "NONE", False)
+        )
+        active_post_rollback = self.store.query_snapshots("WTG-V-3", active_only=True)
+        self.assertEqual([x.snapshot_id for x in active_post_rollback], ["s-v1-rb"])
+        self.assertEqual(active_post_rollback[0].activation_id, 3)
+
         audit = self.store.get_audit_log("WTG-V-3")
         self.assertEqual(audit[0].action, "ROLLBACK")
         self.assertEqual(audit[0].from_version, 2)

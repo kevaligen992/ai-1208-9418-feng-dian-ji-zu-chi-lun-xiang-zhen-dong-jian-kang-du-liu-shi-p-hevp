@@ -160,7 +160,7 @@ class GearboxBaseline:
 
 @dataclass(frozen=True)
 class InspectionSnapshot:
-    """Idempotent persisted health evaluation snapshot tied to a baseline version."""
+    """Idempotent persisted health evaluation snapshot tied to a baseline activation."""
 
     snapshot_id: str
     turbine_id: str
@@ -175,6 +175,11 @@ class InspectionSnapshot:
     ood_flag: bool
     is_superseded: bool = False
     details: dict[str, Any] = field(default_factory=dict)
+    # Monotonic activation identifier (baseline revision at activation time).
+    # Snapshots are queryable as active only while their activation remains the
+    # current one; snapshots from earlier overhauls stay archive-only forever,
+    # even when a rollback restores the same baseline *version*.
+    activation_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -191,6 +196,7 @@ class InspectionSnapshot:
             "ood_flag": self.ood_flag,
             "is_superseded": self.is_superseded,
             "details": self.details,
+            "activation_id": self.activation_id,
         }
 
 

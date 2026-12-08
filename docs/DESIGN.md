@@ -30,18 +30,44 @@ turbine_vault -----+--------------------+--> regime_shift -------+
 - **`maint_decider`**: Combines calibrated failure risk, sustained wear confirmation, drift severity, and gust conditions to assign a maintenance tier (`NORMAL`, `WATCH`, `SCHEDULE_MAINT`, `EMERGENCY_STOP`).
 - **`turbine_vault`**: Persists versioned gearbox baselines, inspection snapshots, and audit logs in SQLite WAL mode with optimistic revision checks and idempotent writes, and provides built-in `bench` and `fuzz` verification runners.
 
-## 3. Baseline Version Propagation
+## 3. Baseline Version Propagation and Activation Epochs
+
+Every baseline change (publish or rollback) opens a new **activation epoch** identified
+by the monotonic head `revision` (`active_activation_id`). Baseline *versions* may
+return after a rollback, but activations never repeat: a rollback to version 1 after an
+overhaul is a distinct activation from the original version-1 commissioning.
 
 Baseline lifecycle changes are coordinated across multiple subsystems:
 
-1. Operators publish or roll back a gearbox baseline via `turbine_vault`, incrementing the monotonic baseline version and revision number.
-2. `band_scaler`, `health_calibrator`, and `regime_shift` bind their active state to the published baseline version and reset window buffers when a version change occurs.
+1. Operators publish or roll back a gearbox baseline via `turbine_vault`, incrementing the monotonic baseline version and revision number and recording a new activation id.
+2. `band_scaler`, `health_calibrator`, and `regime_shift` bind their active state to the published baseline version and reset window buffers when a version change occurs; `maint_decider` additionally resets its post-activation evidence counters.
 3. `maint_decider` verifies that incoming calibrated health scores and shift alerts share the active baseline version; records carrying a stale version are rejected and quarantined instead of triggering maintenance state transitions.
-4. `turbine_vault` marks historical inspection snapshots belonging to superseded baselines so post-overhaul queries return only current-generation evaluations unless historical audit views are explicitly requested.
+4. `turbine_vault` stamps every inspection snapshot with the activation id that produced it. Active snapshot queries join against the current head activation, so snapshots from earlier overhauls remain archive-only forever — even when a rollback restores the same baseline *version*, pre-overhaul alerts can be audited but never re-enter the active maintenance picture.
+5. The runtime evaluates each whole batch under a single pipeline lock and captures the activation id before processing, so the scaled frame, health score, shift alert, decision, and persisted snapshot of one query always belong to the same activation. A publish/rollback landing mid-batch takes effect only on the next batch.
+
+### 3.1 Post-Activation Readiness Gate
+
+Immediately after an activation the sliding windows are empty and vibration samples
+have not accumulated. Reusing scores from the previous activation (for example the
+calm post-overhaul readings right after a rollback) could mask a real mechanical
+defect, while a handful of fresh frames are equally insufficient to confirm an
+emergency. The system therefore assesses evidence readiness itself:
+
+- `maint_decider` counts usable frames and supporting regimes observed *since the
+  activation*. Until `warmup_min_samples` fresh frames accumulate, the decision is
+  marked `evidence_ready=false` with explicit `warmup_reasons`
+  (`ACTIVATION_WARMUP`, `INSUFFICIENT_REGIME_SAMPLES`, `SHIFT_WINDOW_INCOMPLETE`).
+- During warmup, escalation is capped at `warmup_tier_cap` (default
+  `SCHEDULE_MAINT`): thin evidence can never trigger `EMERGENCY_STOP`, yet severe
+  readings still surface as `WATCH`/`SCHEDULE_MAINT` so duty engineers receive a
+  conservative, trustworthy maintenance basis instead of a stale `NORMAL`.
+- Readiness, sample counts, and per-regime window fill are exposed on the health and
+  shifts endpoints so operators can see exactly which readings support the current tier.
 
 ## 4. Persistence & Concurrency Model
 
 - SQLite operates with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `PRAGMA busy_timeout=5000`.
 - Baseline updates require the caller to supply the expected `revision`; concurrent stale updates fail cleanly with a revision conflict error.
-- Snapshot persistence accepts an optional `idempotency_key` so SCADA gateway retries do not duplicate health records.
-- The HTTP service uses `ThreadingHTTPServer` with per-turbine locking around in-memory streaming state and thread-safe SQLite access.
+- Snapshot persistence accepts an optional `idempotency_key` so SCADA gateway retries do not duplicate health records, and stores the producing `activation_id` so each archived evaluation is traceable to one activation.
+- The HTTP service uses `ThreadingHTTPServer` with per-turbine locking around in-memory streaming state and thread-safe SQLite access. Ingest and query paths capture the active baseline under the pipeline lock, guaranteeing that one query's baseline, scores, and snapshots describe a single consistent activation even under concurrent reporting and version changes.
+- The `stress` CLI command runs a long stream with repeated publish/rollback activations and enforces the operational ceilings: single-frame P95 latency at most 3 ms and peak traced memory at most 2 MiB.

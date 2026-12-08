@@ -17,6 +17,7 @@ from .contracts import (
     MaintenanceDecision,
     MaintenanceTier,
     StaleScoreRecord,
+    WarmupReason,
 )
 
 _TIER_ORDER = {
@@ -52,10 +53,22 @@ class MaintenanceTierArbiter:
             maxlen=self._config.max_stale_quarantine
         )
         self._decision_count: int = 0
+        # Post-activation evidence bookkeeping. Every publish/rollback is a fresh
+        # activation, so evidence accumulated under a previous generation never
+        # silently supports the current tier.
+        self._samples_since_activation: int = 0
+        self._regimes_seen: set[str] = set()
+        self._latest_evidence_ready: bool = True
+        self._latest_warmup_reasons: tuple[str, ...] = ()
 
     @property
     def active_baseline_version(self) -> int:
         return self._baseline.version
+
+    @property
+    def activation_id(self) -> int:
+        """Monotonic activation identifier (baseline revision at activation time)."""
+        return self._baseline.revision
 
     @property
     def current_tier(self) -> MaintenanceTier:
@@ -64,6 +77,31 @@ class MaintenanceTierArbiter:
     @property
     def decision_count(self) -> int:
         return self._decision_count
+
+    @property
+    def samples_since_activation(self) -> int:
+        return self._samples_since_activation
+
+    @property
+    def supporting_regime_count(self) -> int:
+        return len(self._regimes_seen)
+
+    def evidence_readiness(self, shift: RegimeShiftAlert | None = None) -> tuple[bool, tuple[str, ...]]:
+        """Assess whether readings observed since activation support the current tier.
+
+        The system — not the caller — decides how much post-activation evidence is
+        sufficient. This keeps rollback warmup honest: right after a rollback the
+        vibration window is empty, so a tier derived from stale post-overhaul scores
+        is flagged provisional until enough fresh samples accumulate.
+        """
+        reasons: list[str] = []
+        if self._samples_since_activation < self._config.warmup_min_samples:
+            reasons.append(WarmupReason.ACTIVATION_WARMUP.value)
+        if len(self._regimes_seen) < self._config.warmup_min_regimes:
+            reasons.append(WarmupReason.INSUFFICIENT_REGIME_SAMPLES.value)
+        if shift is not None and shift.window_samples < self._config.warmup_min_samples:
+            reasons.append(WarmupReason.SHIFT_WINDOW_INCOMPLETE.value)
+        return (not reasons), tuple(reasons)
 
     def sync_baseline(self, new_baseline: GearboxBaseline) -> bool:
         """Propagate baseline upgrade or rollback, resetting escalation hysteresis state."""
@@ -82,6 +120,12 @@ class MaintenanceTierArbiter:
             self._wind_history.clear()
             self._high_risk_streak = 0
             self._recovery_streak = 0
+            # A new activation invalidates all prior evidence; readiness must be
+            # rebuilt from fresh readings rather than inherited.
+            self._samples_since_activation = 0
+            self._regimes_seen.clear()
+            self._latest_evidence_ready = False
+            self._latest_warmup_reasons = (WarmupReason.ACTIVATION_WARMUP.value,)
         return changed
 
     def _detect_gust_transient(self, wind_mps: float) -> bool:
@@ -142,6 +186,10 @@ class MaintenanceTierArbiter:
         """Produce a maintenance tier directive from calibrated health and shift state."""
         self._verify_versions(health, shift)
 
+        # Account for this fresh post-activation reading before readiness evaluation.
+        self._samples_since_activation += 1
+        self._regimes_seen.add(health.regime)
+
         cfg = self._config
         reasons: list[str] = []
         is_gust = self._detect_gust_transient(health.wind_mps)
@@ -201,6 +249,19 @@ class MaintenanceTierArbiter:
             curtailment_deferred = True
             reasons.append("EMI_SPIKE_DAMPENED")
 
+        # Readiness gate: right after a publish/rollback, few post-activation readings
+        # exist. The system decides which readings can support the tier; until enough
+        # fresh evidence accumulates, escalation is capped and the directive is marked
+        # provisional so duty engineers never mistake a warmup guess for a confirmed tier
+        # or inherit a stale score from the previous (e.g. post-overhaul) activation.
+        evidence_ready, warmup_reasons = self.evidence_readiness(shift)
+        if not evidence_ready:
+            cap = cfg.warmup_tier_cap
+            if _TIER_ORDER[candidate] > _TIER_ORDER[cap]:
+                candidate = cap
+                reasons.append("WARMUP_TIER_CAP_APPLIED")
+            reasons.append("EVIDENCE_WARMUP")
+
         # Apply hysteresis: immediate escalation, gradual recovery after consecutive clean frames.
         if _TIER_ORDER[candidate] >= _TIER_ORDER[self._current_tier]:
             final_tier = candidate
@@ -216,6 +277,8 @@ class MaintenanceTierArbiter:
 
         self._current_tier = final_tier
         self._decision_count += 1
+        self._latest_evidence_ready = evidence_ready
+        self._latest_warmup_reasons = warmup_reasons
 
         return MaintenanceDecision(
             turbine_id=health.turbine_id,
@@ -231,6 +294,11 @@ class MaintenanceTierArbiter:
             sustained_confirm_streak=self._high_risk_streak,
             reason_codes=tuple(reasons),
             recommended_action=_ACTION_MAP[final_tier],
+            activation_id=self._baseline.revision,
+            evidence_ready=evidence_ready,
+            samples_since_activation=self._samples_since_activation,
+            supporting_regime_count=len(self._regimes_seen),
+            warmup_reasons=warmup_reasons,
         )
 
     def stale_quarantine_records(self) -> list[StaleScoreRecord]:

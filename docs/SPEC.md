@@ -47,7 +47,22 @@ Transient wind gusts accompanied by brief energy surges are held in confirmation
 `POST /api/v1/baselines` supports two actions (`publish` and `rollback`):
 
 - **`publish`**: Creates or updates a turbine's active gearbox baseline. Updating an existing baseline requires matching `expected_revision`; mismatch returns HTTP `409 Conflict` with error code `REVISION_CONFLICT`.
-- **`rollback`**: Restores a previously persisted `target_version` as the active baseline, creates a new audit revision, and isolates scores produced under the rolled-back version.
+- **`rollback`**: Restores a previously persisted `target_version` as the active baseline and creates a new audit revision. A rollback opens a *new activation*: snapshots produced under any earlier activation (including the original commissioning of `target_version`) stay archived and query-only, and never re-enter the active view. In-memory windows reset and the maintenance decision enters evidence warmup until enough fresh post-rollback readings accumulate.
+
+## 4a. Activation Epoch and Evidence Readiness
+
+Each publish or rollback increments the monotonic head revision and assigns it as the
+`activation_id`. All artifacts of an evaluation — scaled frame, calibrated health,
+shift alert, maintenance decision, and persisted snapshot — carry the same
+`activation_id`, and active health queries return only snapshots matching the current
+head activation.
+
+While fewer than the configured warmup threshold of fresh readings exist, the health
+payload reports `readiness.evidence_ready = false` together with machine-readable
+`warmup_reasons`, and maintenance escalation is capped below `EMERGENCY_STOP`. This
+guarantees a trustworthy tier across version changes: stale scores from a superseded
+activation are never reused, and thin post-activation evidence is flagged rather than
+silently trusted.
 
 ## 5. Error Codes
 

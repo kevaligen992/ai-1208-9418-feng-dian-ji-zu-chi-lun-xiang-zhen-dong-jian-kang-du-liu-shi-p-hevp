@@ -114,7 +114,7 @@ def default_baseline_for_turbine(turbine_id: str, notes: str = "Commissioning de
 
 
 class _TurbinePipeline:
-    """Per-turbine stateful streaming pipeline synchronized to an active baseline version."""
+    """Per-turbine stateful streaming pipeline synchronized to an active baseline activation."""
 
     def __init__(self, baseline: GearboxBaseline) -> None:
         self.lock = threading.RLock()
@@ -129,6 +129,16 @@ class _TurbinePipeline:
         self.latest_decision: MaintenanceDecision | None = None
         self.latest_health: CalibratedHealth | None = None
         self.latest_shift: RegimeShiftAlert | None = None
+
+    @property
+    def baseline(self) -> GearboxBaseline:
+        """Baseline currently bound to every stateful subsystem."""
+        return self.scaler.baseline
+
+    @property
+    def activation_id(self) -> int:
+        """Activation epoch (revision) shared by scaler, calibrator, shift, and decider."""
+        return self.decider.activation_id
 
     def sync_baseline(self, baseline: GearboxBaseline) -> bool:
         """Propagate baseline version update or rollback across all stateful subsystems."""
@@ -145,6 +155,23 @@ class _TurbinePipeline:
                 self.latest_health = None
                 self.latest_shift = None
             return changed
+
+    def readiness_snapshot(self) -> dict[str, Any]:
+        """System-assessed evidence readiness for the current activation's tier."""
+        with self.lock:
+            ready, reasons = self.decider.evidence_readiness(self.latest_shift)
+            return {
+                "activation_id": self.activation_id,
+                "baseline_version": self.baseline.version,
+                "evidence_ready": ready,
+                "samples_since_activation": self.decider.samples_since_activation,
+                "supporting_regime_count": self.decider.supporting_regime_count,
+                "warmup_reasons": list(reasons),
+                "regime_window_samples": {
+                    regime.value: self.shift_monitor.evaluate_regime(regime.value).window_samples
+                    for regime in OperatingRegime
+                },
+            }
 
 
 class GearboxMonitoringRuntime:
@@ -186,6 +213,26 @@ class GearboxMonitoringRuntime:
             else:
                 pipe.sync_baseline(active)
             return pipe
+
+    def _locked_pipeline_snapshot(
+        self, turbine_id: str
+    ) -> tuple[_TurbinePipeline, GearboxBaseline, int]:
+        """Return pipeline, bound baseline, and activation id under one consistent lock.
+
+        All three describe the same activation. Callers keep the pipeline lock while
+        consuming them so a concurrent publish/rollback cannot interleave a different
+        baseline generation into a single query or batch.
+        """
+        pipe = self._get_or_init_pipeline(turbine_id, auto_seed=False)
+        pipe.lock.acquire()
+        try:
+            # Re-sync inside the lock to pick up an activation that landed while waiting.
+            active = self._vault.get_active_baseline(turbine_id)
+            pipe.sync_baseline(active)
+            return pipe, pipe.baseline, pipe.activation_id
+        except BaseException:
+            pipe.lock.release()
+            raise
 
     def publish_baseline(
         self,
@@ -240,6 +287,10 @@ class GearboxMonitoringRuntime:
         persist: bool,
         idempotency_prefix: str | None = None,
     ) -> dict[str, Any] | None:
+        # Capture the activation epoch before any work so the whole evaluation —
+        # scaled frame, health score, shift alert, decision, and persisted snapshot —
+        # is provably bound to one activation even if a publish/rollback lands mid-batch.
+        activation_id = pipe.activation_id
         scaled = pipe.scaler.scale_frame(frame)
         if scaled is None:
             return None
@@ -256,6 +307,18 @@ class GearboxMonitoringRuntime:
         shift_alert = pipe.shift_monitor.observe(scaled, trimmed_z=trimmed.trimmed_value)
         decision = pipe.decider.decide(health, shift_alert)
 
+        # Hard invariant: every artifact of this evaluation shares one activation.
+        if not (
+            scaled.baseline_version == health.baseline_version
+            == shift_alert.baseline_version == decision.baseline_version
+            == pipe.baseline.version
+            and decision.activation_id == activation_id
+        ):
+            raise VaultError(
+                VaultErrorCode.STORAGE_ERROR,
+                "Internal activation epoch mismatch during frame evaluation",
+            )
+
         pipe.latest_health = health
         pipe.latest_shift = shift_alert
         pipe.latest_decision = decision
@@ -264,9 +327,9 @@ class GearboxMonitoringRuntime:
             idem_key = (
                 f"{idempotency_prefix}:{scaled.seq}"
                 if idempotency_prefix
-                else f"v{decision.baseline_version}:seq{scaled.seq}:ts{scaled.ts_ms}"
+                else f"a{activation_id}:v{decision.baseline_version}:seq{scaled.seq}:ts{scaled.ts_ms}"
             )
-            raw_id = f"{scaled.turbine_id}:{idem_key}:{decision.baseline_version}"
+            raw_id = f"{scaled.turbine_id}:{idem_key}:{activation_id}"
             snap_id = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:24]
             snapshot = InspectionSnapshot(
                 snapshot_id=snap_id,
@@ -280,8 +343,12 @@ class GearboxMonitoringRuntime:
                 maint_tier=decision.tier.value,
                 shift_level=shift_alert.level.value,
                 ood_flag=health.ood_flag,
+                activation_id=activation_id,
                 details={
                     "seq": scaled.seq,
+                    "activation_id": activation_id,
+                    "evidence_ready": decision.evidence_ready,
+                    "samples_since_activation": decision.samples_since_activation,
                     "impulse_kind": trimmed.kind.value,
                     "was_suppressed": trimmed.is_suppressed,
                     "reason_codes": list(decision.reason_codes),
@@ -295,6 +362,8 @@ class GearboxMonitoringRuntime:
             "ts_ms": scaled.ts_ms,
             "regime": scaled.regime.value,
             "baseline_version": decision.baseline_version,
+            "activation_id": activation_id,
+            "evidence_ready": decision.evidence_ready,
             "channel_state": scaled.channel_state,
             "impulse_kind": trimmed.kind.value,
             "was_suppressed": trimmed.is_suppressed,
@@ -318,6 +387,11 @@ class GearboxMonitoringRuntime:
         """Process a batch of raw accelerometer frames end-to-end and return summary."""
         pipe = self._get_or_init_pipeline(turbine_id, auto_seed=True)
         with pipe.lock:
+            # Re-sync inside the processing lock so the whole batch runs against one
+            # activation that cannot change until the batch completes.
+            active = self._vault.get_active_baseline(turbine_id)
+            pipe.sync_baseline(active)
+            activation_id = pipe.activation_id
             ready = pipe.feed.ingest_batch(raw_frames)
             if flush:
                 ready.extend(pipe.feed.flush())
@@ -335,49 +409,69 @@ class GearboxMonitoringRuntime:
             return {
                 "turbine_id": turbine_id,
                 "baseline_version": pipe.decider.active_baseline_version,
+                "activation_id": activation_id,
                 "ingested_frames": len(raw_frames),
                 "evaluated_frames": len(results),
                 "feed_metrics": pipe.feed.metrics_snapshot().to_dict(),
                 "latest_decision": pipe.latest_decision.to_dict() if pipe.latest_decision else None,
+                "readiness": pipe.readiness_snapshot(),
                 "evaluations": results,
             }
 
     def get_turbine_health(self, turbine_id: str, history_limit: int = 20) -> dict[str, Any]:
-        """Return active baseline info, live decision, and non-superseded snapshot history."""
-        active = self._vault.get_active_baseline(turbine_id)
-        pipe = self._get_or_init_pipeline(turbine_id, auto_seed=False)
-        snapshots = self._vault.query_snapshots(turbine_id, active_only=True, limit=history_limit)
-        audit = self._vault.get_audit_log(turbine_id, limit=10)
-        with pipe.lock:
+        """Return active baseline info, live decision, and current-activation snapshot history.
+
+        The baseline, in-memory scores, readiness, and persisted snapshots all describe
+        the same activation because they are read together under the pipeline lock.
+        Snapshots from earlier overhauls stay in the archive view only.
+        """
+        pipe, active, activation_id = self._locked_pipeline_snapshot(turbine_id)
+        try:
+            # Vault filtering joins on the same activation id captured under the lock.
+            snapshots = self._vault.query_snapshots(turbine_id, active_only=True, limit=history_limit)
+            archive = self._vault.query_snapshots(turbine_id, active_only=False, limit=history_limit)
+            audit = self._vault.get_audit_log(turbine_id, limit=10)
+            readiness = pipe.readiness_snapshot()
+            archived_snapshots = [
+                s.to_dict() for s in archive if s.activation_id != activation_id
+            ]
             return {
                 "turbine_id": turbine_id,
                 "active_baseline": {
                     "baseline_id": active.baseline_id,
                     "version": active.version,
                     "revision": active.revision,
+                    "activation_id": activation_id,
                     "notes": active.notes,
                 },
                 "current_tier": pipe.decider.current_tier.value,
                 "latest_decision": pipe.latest_decision.to_dict() if pipe.latest_decision else None,
                 "latest_health": pipe.latest_health.to_dict() if pipe.latest_health else None,
+                "readiness": readiness,
                 "feed_metrics": pipe.feed.metrics_snapshot().to_dict(),
                 "regime_statistics": pipe.scaler.all_regime_statistics(),
                 "active_snapshots": [s.to_dict() for s in snapshots],
+                "archived_snapshots": archived_snapshots,
                 "audit_log": [a.to_dict() for a in audit],
             }
+        finally:
+            pipe.lock.release()
 
     def get_turbine_shifts(self, turbine_id: str) -> dict[str, Any]:
         """Return current sliding-window regime distribution shift assessments."""
-        active = self._vault.get_active_baseline(turbine_id)
-        pipe = self._get_or_init_pipeline(turbine_id, auto_seed=False)
-        with pipe.lock:
+        pipe, active, activation_id = self._locked_pipeline_snapshot(turbine_id)
+        try:
             alerts = [a.to_dict() for a in pipe.shift_monitor.current_alerts()]
             return {
                 "turbine_id": turbine_id,
                 "baseline_version": active.version,
                 "revision": active.revision,
+                "activation_id": activation_id,
+                "readiness": pipe.readiness_snapshot(),
                 "shifts": alerts,
             }
+        finally:
+            pipe.lock.release()
 
     def run_demo(self) -> dict[str, Any]:
         """Run an end-to-end sample workflow including EMI spike suppression and version upgrade."""
@@ -503,6 +597,102 @@ class GearboxMonitoringRuntime:
 
         harness = BenchmarkHarness()
         return harness.run(items=items, step_fn=step, warmup=48)
+
+    def run_regime_switch_stress(
+        self,
+        items: int = 2400,
+        switch_every: int = 200,
+        p95_limit_ms: float = 3.0,
+        memory_limit_bytes: int = 2 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Long-stream stress test with repeated baseline activations (publish/rollback).
+
+        Measures single-frame P95 latency and peak traced memory across a stream that
+        keeps switching the active baseline, exercising activation epoch propagation,
+        warmup readiness gating, and bounded-window resets. Operational limits:
+        P95 <= ``p95_limit_ms`` and peak memory <= ``memory_limit_bytes``.
+        """
+        turbine_id = "WTG-STRESS-001"
+        baseline = default_baseline_for_turbine(turbine_id, notes="Stress baseline")
+        pipe = _TurbinePipeline(baseline)
+        rng = random.Random(77123)
+        t_base = 1733800000000
+        activation_switches = 0
+        versions_seen: list[int] = []
+        current_baseline = baseline
+
+        def _next_baseline(prev: GearboxBaseline) -> GearboxBaseline:
+            nonlocal activation_switches
+            activation_switches += 1
+            # Even switches publish a new version; odd switches roll back to the
+            # prior version while still creating a fresh activation (new revision).
+            if activation_switches % 2 == 0:
+                next_version = prev.version + 1
+            else:
+                next_version = max(1, prev.version - 1)
+            return GearboxBaseline(
+                turbine_id=turbine_id,
+                baseline_id=f"BL-STRESS-{activation_switches}",
+                version=next_version,
+                revision=prev.revision + 1,
+                calibration_slope=prev.calibration_slope,
+                calibration_intercept=prev.calibration_intercept,
+                calibration_temperature=prev.calibration_temperature,
+                ood_z_threshold=prev.ood_z_threshold,
+                regimes=prev.regimes,
+                notes=f"stress activation {activation_switches}",
+            )
+
+        def step(idx: int) -> None:
+            nonlocal current_baseline
+            if idx > 0 and idx % switch_every == 0:
+                current_baseline = _next_baseline(current_baseline)
+                pipe.sync_baseline(current_baseline)
+                versions_seen.append(current_baseline.version)
+            regime_choice = idx % 3
+            if regime_choice == 0:
+                wind, rpm, mean_v = 5.5, 8.8, 1.85
+            elif regime_choice == 1:
+                wind, rpm, mean_v = 10.2, 14.2, 3.20
+            else:
+                wind, rpm, mean_v = 16.4, 18.5, 4.95
+            val = mean_v + rng.gauss(0.0, 0.35)
+            if idx % 97 == 0 and idx > 10:
+                val += 48.0
+            unit = "g" if idx % 2 == 0 else "m/s^2"
+            raw_val = val / 9.80665 if unit == "g" else val
+            frame = RawAccelFrame(
+                turbine_id=turbine_id,
+                seq=idx + 1,
+                ts_ms=t_base + idx * 500,
+                value=raw_val,
+                unit=unit,
+                wind_mps=wind,
+                rpm=rpm,
+                status="OK",
+            )
+            ready = pipe.feed.ingest(frame)
+            for norm in ready:
+                self._process_normalized_frame(pipe, norm, persist=False)
+
+        harness = BenchmarkHarness()
+        report = harness.run(items=items, step_fn=step, warmup=48)
+        within_p95 = report.p95_ms <= p95_limit_ms
+        within_memory = report.peak_memory_bytes <= memory_limit_bytes
+        return {
+            "status": "ok" if (within_p95 and within_memory) else "limit_exceeded",
+            "items_processed": report.items_processed,
+            "activation_switches": activation_switches,
+            "distinct_versions": len(set(versions_seen)) + 1,
+            "p95_ms": report.p95_ms,
+            "p95_limit_ms": p95_limit_ms,
+            "p95_within_limit": within_p95,
+            "peak_memory_bytes": report.peak_memory_bytes,
+            "memory_limit_bytes": memory_limit_bytes,
+            "memory_within_limit": within_memory,
+            "throughput_items_per_sec": report.throughput_items_per_sec,
+            "bench_report": report.to_dict(),
+        }
 
     def run_fuzz(self, seed: int = 202611, trials_per_probe: int = 12) -> FuzzReport:
         """Execute adversarial probes covering EMI spikes, affine invariance, chunks, and extremes."""

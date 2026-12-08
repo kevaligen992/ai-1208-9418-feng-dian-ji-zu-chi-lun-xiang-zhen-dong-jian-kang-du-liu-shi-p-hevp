@@ -7,6 +7,7 @@ from .contracts import (
     MaintenanceDecision,
     MaintenanceTier,
     StaleScoreRecord,
+    WarmupReason,
 )
 from .service import MaintenanceTierArbiter
 
@@ -18,4 +19,5 @@ __all__ = [
     "MaintenanceTier",
     "MaintenanceTierArbiter",
     "StaleScoreRecord",
+    "WarmupReason",
 ]
