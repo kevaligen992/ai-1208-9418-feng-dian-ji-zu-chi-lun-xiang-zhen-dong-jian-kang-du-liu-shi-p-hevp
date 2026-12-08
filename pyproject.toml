@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "turbine-gear-health"
+version = "1.0.0"
+description = "Streaming onshore wind-turbine gearbox vibration health assessment and electromagnetic impulse suppression"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start_directory = "tests"
+pattern = "test_*.py"

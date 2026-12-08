@@ -1,0 +1,55 @@
+{
+  "service_name": "turbine-gear-health",
+  "default_gravity_mps2": 9.80665,
+  "feed": {
+    "max_buffer_frames": 512,
+    "watermark_delay_ms": 1500,
+    "clip_limit_mps2": 180.0
+  },
+  "impulse_trimmer": {
+    "window_size": 48,
+    "huber_delta": 2.5,
+    "sustained_confirm_count": 4,
+    "spike_ratio_threshold": 3.5
+  },
+  "regime_shift": {
+    "window_size": 64,
+    "num_bins": 8,
+    "watch_threshold": 0.18,
+    "alert_threshold": 0.36,
+    "critical_threshold": 0.56
+  },
+  "maint_decider": {
+    "watch_risk": 0.35,
+    "schedule_risk": 0.62,
+    "emergency_risk": 0.85,
+    "gust_wind_delta_mps": 4.5,
+    "confirm_frames": 3
+  },
+  "default_regimes": {
+    "LOW_WIND": {
+      "wind_min_mps": 3.0,
+      "wind_max_mps": 7.5,
+      "rpm_min": 6.0,
+      "rpm_max": 11.5,
+      "center_mps2": 1.85,
+      "scale_mps2": 0.42
+    },
+    "RATED_WIND": {
+      "wind_min_mps": 7.5,
+      "wind_max_mps": 13.5,
+      "rpm_min": 11.5,
+      "rpm_max": 16.5,
+      "center_mps2": 3.2,
+      "scale_mps2": 0.68
+    },
+    "HIGH_WIND": {
+      "wind_min_mps": 13.5,
+      "wind_max_mps": 25.0,
+      "rpm_min": 16.5,
+      "rpm_max": 20.5,
+      "center_mps2": 4.95,
+      "scale_mps2": 0.95
+    }
+  }
+}

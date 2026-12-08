@@ -1,0 +1,47 @@
+{
+  "turbine_id": "WTG-NORTH-014",
+  "baseline": {
+    "baseline_id": "BL-2026-Q4",
+    "version": 1,
+    "revision": 1,
+    "notes": "Post-alignment commissioning baseline for 4.5MW planetary gearbox",
+    "calibration_slope": 1.15,
+    "calibration_intercept": -2.4,
+    "calibration_temperature": 1.0,
+    "ood_z_threshold": 6.0,
+    "regimes": {
+      "LOW_WIND": {
+        "center_mps2": 1.85,
+        "scale_mps2": 0.42,
+        "reference_edges": [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+        "reference_hist": [0.01, 0.03, 0.13, 0.33, 0.33, 0.13, 0.03, 0.01]
+      },
+      "RATED_WIND": {
+        "center_mps2": 3.2,
+        "scale_mps2": 0.68,
+        "reference_edges": [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+        "reference_hist": [0.01, 0.03, 0.13, 0.33, 0.33, 0.13, 0.03, 0.01]
+      },
+      "HIGH_WIND": {
+        "center_mps2": 4.95,
+        "scale_mps2": 0.95,
+        "reference_edges": [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+        "reference_hist": [0.01, 0.03, 0.13, 0.33, 0.33, 0.13, 0.03, 0.01]
+      }
+    }
+  },
+  "frames": [
+    {"seq": 1, "ts_ms": 1733600001000, "value": 0.32, "unit": "g", "wind_mps": 9.2, "rpm": 13.8, "status": "OK"},
+    {"seq": 2, "ts_ms": 1733600002000, "value": 3.35, "unit": "m/s^2", "wind_mps": 9.4, "rpm": 14.0, "status": "OK"},
+    {"seq": 3, "ts_ms": 1733600003000, "value": 0.34, "unit": "g", "wind_mps": 9.6, "rpm": 14.1, "status": "OK"},
+    {"seq": 4, "ts_ms": 1733600004000, "value": 64.0, "unit": "m/s^2", "wind_mps": 9.5, "rpm": 14.0, "status": "OK"},
+    {"seq": 5, "ts_ms": 1733600005000, "value": 3.28, "unit": "m/s^2", "wind_mps": 9.3, "rpm": 13.9, "status": "OK"},
+    {"seq": 6, "ts_ms": 1733600006000, "value": null, "unit": "m/s^2", "wind_mps": 9.5, "rpm": 14.0, "status": "MISSING"},
+    {"seq": 7, "ts_ms": 1733600007000, "value": 0.0, "unit": "m/s^2", "wind_mps": 3.1, "rpm": 6.2, "status": "ZERO_READING"},
+    {"seq": 8, "ts_ms": 1733600008000, "value": 185.0, "unit": "m/s^2", "wind_mps": 10.1, "rpm": 14.3, "status": "SENSOR_CLIPPED"},
+    {"seq": 9, "ts_ms": 1733600009000, "value": 5.4, "unit": "m/s^2", "wind_mps": 10.2, "rpm": 14.4, "status": "OK"},
+    {"seq": 10, "ts_ms": 1733600010000, "value": 5.9, "unit": "m/s^2", "wind_mps": 10.3, "rpm": 14.5, "status": "OK"},
+    {"seq": 11, "ts_ms": 1733600011000, "value": 6.3, "unit": "m/s^2", "wind_mps": 10.4, "rpm": 14.6, "status": "OK"},
+    {"seq": 12, "ts_ms": 1733600012000, "value": 6.8, "unit": "m/s^2", "wind_mps": 10.5, "rpm": 14.7, "status": "OK"}
+  ]
+}
